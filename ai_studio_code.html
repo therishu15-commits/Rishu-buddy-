@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D Hand-Tracked Particle System</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: sans-serif; }
+        #canvas-container { width: 100vw; height: 100vh; position: absolute; top: 0; left: 0; z-index: 1; }
+        #video-input { position: absolute; top: 10px; left: 10px; width: 160px; height: 120px; z-index: 2; transform: scaleX(-1); opacity: 0.5; border-radius: 8px; }
+        #ui { position: absolute; bottom: 20px; left: 20px; color: white; z-index: 2; pointer-events: none; }
+        h1 { margin: 0; font-size: 1.2rem; text-transform: uppercase; letter-spacing: 2px; }
+        p { font-size: 0.8rem; opacity: 0.8; }
+        .loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; z-index: 10; font-size: 1.5rem; transition: opacity 0.5s; }
+    </style>
+</head>
+<body>
+
+    <div id="loading" class="loading">Loading AI & Shaders...</div>
+    <video id="video-input" playsinline></video>
+    <div id="canvas-container"></div>
+    
+    <div id="ui">
+        <h1>Particle Morph</h1>
+        <p>🖐 Open Hand: Expand | ✊ Fist: Condense</p>
+        <p>👌 Pinch (Thumb+Index): Change Shape</p>
+        <p>Current Shape: <span id="shape-name">Sphere</span></p>
+    </div>
+
+    <!-- Import Three.js and MediaPipe -->
+    <script type="module">
+        import * as THREE from 'https://cdn.skypack.dev/three@0.136.0';
+        import { Hands } from 'https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js';
+        import { Camera } from 'https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js';
+
+        // --- CONFIGURATION ---
+        const PARTICLE_COUNT = 15000;
+        const PARTICLE_SIZE = 4.0;
+        
+        // --- SHAPES GENERATOR ---
+        const Shapes = {
+            Sphere: (i) => {
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos((Math.random() * 2) - 1);
+                const r = 2.5;
+                return new THREE.Vector3(
+                    r * Math.sin(phi) * Math.cos(theta),
+                    r * Math.sin(phi) * Math.sin(theta),
+                    r * Math.cos(phi)
+                );
+            },
+            Heart: (i) => {
+                // Parametric Heart
+                let t = Math.random() * Math.PI * 2;
+                let u = Math.random() * Math.PI;
+                let x = 16 * Math.pow(Math.sin(t), 3);
+                let y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+                let z = 8 * Math.cos(u) * Math.sin(t); // Give it thickness
+                const scale = 0.15;
+                return new THREE.Vector3(x * scale, y * scale, z * scale);
+            },
+            Saturn: (i) => {
+                const scale = 2.0;
+                if (i % 3 === 0) {
+                    // Planet
+                    const theta = Math.random() * Math.PI * 2;
+                    const phi = Math.acos((Math.random() * 2) - 1);
+                    return new THREE.Vector3(
+                        1.2 * Math.sin(phi) * Math.cos(theta),
+                        1.2 * Math.sin(phi) * Math.sin(theta),
+                        1.2 * Math.cos(phi)
+                    );
+                } else {
+                    // Ring
+                    const angle = Math.random() * Math.PI * 2;
+                    const r = 2.0 + Math.random() * 1.5;
+                    return new THREE.Vector3(
+                        r * Math.cos(angle),
+                        (Math.random() - 0.5) * 0.1, // Flat
+                        r * Math.sin(angle)
+                    ).applyAxisAngle(new THREE.Vector3(1, 0, 1).normalize(), 0.5); // Tilt
+                }
+            },
+            Flower: (i) => {
+                // Polar Rose
+                const k = 4; // Petals
+                const theta = Math.random() * Math.PI * 2;
+                const r = Math.cos(k * theta) + 2; 
+                const phi = (Math.random() - 0.5) * 1.0; // Thickness
+                const x = r * Math.cos(theta);
+                const y = r * Math.sin(theta);
+                const z = phi;
+                return new THREE.Vector3(x, y, z);
+            },
+            DNA: (i) => {
+                const t = (i / PARTICLE_COUNT) * Math.PI * 20;
+                const radius = 1.5;
+                const x = Math.cos(t) * radius;
+                const z = Math.sin(t) * radius;
+                const y = (i / PARTICLE_COUNT) * 10 - 5;
+                // Double helix offset
+                const offset = (i % 2 === 0) ? 0 : Math.PI;
+                return new THREE.Vector3(
+                    Math.cos(t + offset) * radius,
+                    y,
+                    Math.sin(t + offset) * radius
+                );
+            }
+        };
+
+        const shapeKeys = Object.keys(Shapes);
+        let currentShapeIndex = 0;
+
+        // --- THREE.JS SETUP ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.z = 8;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        container.appendChild(renderer.domElement);
+
+        // --- PARTICLE SYSTEM ---
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(PARTICLE_COUNT * 3);
+        const targets = new Float32Array(PARTICLE_COUNT * 3);
+        const colors = new Float32Array(PARTICLE_COUNT * 3);
+        const sizes = new Float32Array(PARTICLE_COUNT);
+
+        const baseColor = new THREE.Color();
+        const targetColor = new THREE.Color();
+
+        // Initialize positions
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const v = Shapes[shapeKeys[0]](i);
+            positions[i * 3] = v.x;
+            positions[i * 3 + 1] = v.y;
+            positions[i * 3 + 2] = v.z;
+            
+            targets[i * 3] = v.x;
+            targets[i * 3 + 1] = v.y;
+            targets[i * 3 + 2] = v.z;
+
+            sizes[i] = Math.random();
+            
+            baseColor.setHSL(Math.random(), 0.8, 0.5);
+            colors[i * 3] = baseColor.r;
+            colors[i * 3 + 1] = baseColor.g;
+            colors[i * 3 + 2] = baseColor.b;
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute('target', new THREE.BufferAttribute(targets, 3));
+        geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+
+        // --- CUSTOM SHADER ---
+        // Using shaders ensures 60FPS even with interaction math
+        const material = new THREE.ShaderMaterial({
+            uniforms: {
+                uTime: { value: 0 },
+                uMix: { value: 0 }, // 0 = current, 1 = target
+                uHandPos: { value: new THREE.Vector3(0, 0, 0) },
+                uHandActive: { value: 0.0 },
+                uSpread: { value: 0.0 }, // 0 = tight, 1 = exploded
+                uPixelRatio: { value: renderer.getPixelRatio() }
+            },
+            vertexShader: `
+                uniform float uTime;
+                uniform float uMix;
+                uniform float uSpread;
+                uniform vec3 uHandPos;
+                uniform float uHandActive;
+                uniform float uPixelRatio;
+
+                attribute vec3 target;
+                attribute vec3 color;
+                attribute float size;
+
+                varying vec3 vColor;
+
+                // Curl noise or simple noise could go here for "smoke" effects
+                // but we will use simple trigonometry for performance
+
+                void main() {
+                    vColor = color;
+
+                    // Morph logic
+                    vec3 pos = mix(position, target, uMix);
+
+                    // Hand Interaction
+                    if (uHandActive > 0.5) {
+                        float d = distance(pos, uHandPos);
+                        
+                        // Hand attraction/repulsion based on Spread value
+                        // If spread is high (open hand), particles expand from hand
+                        // If spread is low (fist), particles gravitate to hand
+                        
+                        vec3 dir = normalize(pos - uHandPos);
+                        
+                        // Interactive force
+                        float force = (1.0 - uSpread) * 3.0; // Attraction strength
+                        float repel = uSpread * 2.0;         // Repulsion strength
+                        
+                        // Apply attraction (Fist)
+                        if(uSpread < 0.2) {
+                             pos -= dir * (3.0 / (d + 0.1)) * 0.1;
+                        } 
+                        // Apply repulsion/expansion (Open Hand)
+                        else {
+                             pos += dir * (3.0 / (d + 0.1)) * repel * 0.5;
+                        }
+                    }
+
+                    // Idle Animation (breathing)
+                    pos.x += sin(uTime * 2.0 + pos.y) * 0.05;
+                    pos.y += cos(uTime * 1.5 + pos.x) * 0.05;
+
+                    vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                    gl_PointSize = (size * 4.0 + 2.0) * uPixelRatio * (10.0 / -mvPosition.z);
+                    gl_Position = projectionMatrix * mvPosition;
+                }
+            `,
+            fragmentShader: `
+                varying vec3 vColor;
+                
+                void main() {
+                    // Circular particles
+                    float r = distance(gl_PointCoord, vec2(0.5));
+                    if (r > 0.5) discard;
+
+                    // Glow effect center
+                    float glow = 1.0 - (r * 2.0);
+                    glow = pow(glow, 1.5);
+
+                    gl_FragColor = vec4(vColor, glow);
+                }
+            `,
+            transparent: true,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        // --- TRANSITION LOGIC ---
+        let isTransitioning = false;
+        
+        function switchShape(shapeName) {
+            if (isTransitioning) return;
+            isTransitioning = true;
+            
+            document.getElementById('shape-name').innerText = shapeName;
+
+            // 1. Update Geometry "position" to current visible state
+            // (In a real advanced engine, we'd use transform feedback, but here we snap CPU data)
+            // Ideally we just swap 'target' to 'position' buffers, but let's recompute for simplicity
+            
+            const currentAttr = geometry.attributes.position;
+            const targetAttr = geometry.attributes.target;
+            
+            // Calculate new targets
+            const generator = Shapes[shapeName];
+            const tempColor = new THREE.Color();
+            const colorHue = Math.random();
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                // Determine start position (current target becomes start)
+                currentAttr.setXYZ(i, targetAttr.getX(i), targetAttr.getY(i), targetAttr.getZ(i));
+                
+                // Determine new target
+                const v = generator(i);
+                targetAttr.setXYZ(i, v.x, v.y, v.z);
+
+                // Update colors for flavor
+                tempColor.setHSL(colorHue + (v.y * 0.1), 0.8, 0.5);
+                geometry.attributes.color.setXYZ(i, tempColor.r, tempColor.g, tempColor.b);
+            }
+
+            currentAttr.needsUpdate = true;
+            targetAttr.needsUpdate = true;
+            geometry.attributes.color.needsUpdate = true;
+
+            // Reset mix uniform and animate it
+            material.uniforms.uMix.value = 0;
+            
+            let progress = 0;
+            const anim = () => {
+                progress += 0.02;
+                material.uniforms.uMix.value = progress; // cubic ease out could be added here
+                if (progress < 1) {
+                    requestAnimationFrame(anim);
+                } else {
+                    material.uniforms.uMix.value = 1;
+                    isTransitioning = false;
+                }
+            };
+            anim();
+        }
+
+        // --- MEDIAPIPE LOGIC ---
+        const videoElement = document.getElementById('video-input');
+        let pinchDebounce = false;
+
+        function onResults(results) {
+            document.getElementById('loading').style.opacity = 0;
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0];
+                
+                // 1. Map Coordinates (Normalized 0-1 to Three.js World)
+                // Video is mirrored, so we invert X
+                const x = (1.0 - landmarks[9].x) * 2 - 1; 
+                const y = -(landmarks[9].y * 2 - 1); 
+                const z = 0; // Depth estimation is hard, keeping fixed plane
+                
+                // Map -1 to 1 range to camera frustum size roughly
+                const vec = new THREE.Vector3(x * 5, y * 3, z);
+                
+                // Lerp for smoothness
+                material.uniforms.uHandPos.value.lerp(vec, 0.1);
+                material.uniforms.uHandActive.value = 1.0;
+
+                // 2. Gesture Detection
+                
+                // A. PINCH (Thumb tip to Index tip distance)
+                const thumbTip = landmarks[4];
+                const indexTip = landmarks[8];
+                const pinchDist = Math.hypot(thumbTip.x - indexTip.x, thumbTip.y - indexTip.y);
+                
+                if (pinchDist < 0.05) {
+                    if (!pinchDebounce) {
+                        // Trigger Shape Switch
+                        currentShapeIndex = (currentShapeIndex + 1) % shapeKeys.length;
+                        switchShape(shapeKeys[currentShapeIndex]);
+                        pinchDebounce = true;
+                        
+                        // Flash effect
+                        material.uniforms.uSpread.value = 1.0; 
+                    }
+                } else {
+                    pinchDebounce = false;
+                }
+
+                // B. OPEN/CLOSE (Avg distance of fingertips to wrist)
+                const wrist = landmarks[0];
+                const tips = [8, 12, 16, 20]; // Index, Middle, Ring, Pinky
+                let totalDist = 0;
+                tips.forEach(idx => {
+                    totalDist += Math.hypot(landmarks[idx].x - wrist.x, landmarks[idx].y - wrist.y);
+                });
+                const avgDist = totalDist / 4;
+
+                // avgDist: ~0.15 (Closed), ~0.4 (Open)
+                // Normalize to 0 (Closed) - 1 (Open)
+                const spreadVal = Math.max(0, Math.min(1, (avgDist - 0.2) * 3.0));
+                
+                // Smoothly update spread uniform
+                material.uniforms.uSpread.value += (spreadVal - material.uniforms.uSpread.value) * 0.1;
+
+            } else {
+                // No hand detected
+                material.uniforms.uHandActive.value = 0.0;
+            }
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        const cameraFeed = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 320,
+            height: 240
+        });
+
+        cameraFeed.start();
+
+        // --- MAIN LOOP ---
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const time = clock.getElapsedTime();
+            material.uniforms.uTime.value = time;
+
+            // Gentle rotation of the whole system
+            particles.rotation.y = time * 0.1;
+            particles.rotation.z = Math.sin(time * 0.2) * 0.1;
+
+            renderer.render(scene, camera);
+        }
+
+        animate();
+
+        // Handle Resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            material.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+        });
+
+    </script>
+</body>
+</html>
